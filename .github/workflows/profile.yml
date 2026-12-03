@@ -1,0 +1,71 @@
+name: Organization profile
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    name: Profile assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Validate profile logo
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          import zlib
+
+          logo = Path('profile/tysonx-logo.png')
+          source = 'https://raw.githubusercontent.com/TysonX-Teoranta/.github/main/' + logo.as_posix()
+          assert f'src="{source}"' in Path('profile/README.md').read_text(), 'README logo link is missing'
+          assert not logo.is_symlink(), 'Logo must be a repository file'
+          data = logo.read_bytes()
+          assert data[:8] == b'\x89PNG\r\n\x1a\n', 'Logo is not a PNG'
+          chunks = []
+          offset = 8
+          while offset < len(data):
+              length = struct.unpack_from('>I', data, offset)[0]
+              kind = data[offset + 4:offset + 8]
+              payload = data[offset + 8:offset + 8 + length]
+              checksum = struct.unpack_from('>I', data, offset + 8 + length)[0]
+              assert zlib.crc32(kind + payload) == checksum, 'PNG chunk checksum failed'
+              chunks.append((kind, payload))
+              offset += length + 12
+          assert offset == len(data), 'PNG is truncated'
+          assert chunks[0][0] == b'IHDR' and chunks[-1] == (b'IEND', b''), 'PNG boundaries are invalid'
+          width, height, depth, color, compression, filtering, interlace = struct.unpack('>IIBBBBB', chunks[0][1])
+          depths = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+          assert width > 0 and height > 0 and depth in depths.get(color, ()), 'PNG dimensions or color format are invalid'
+          assert compression == filtering == 0 and interlace in (0, 1), 'PNG encoding is invalid'
+          if color == 3:
+              palette = [payload for kind, payload in chunks if kind == b'PLTE']
+              assert len(palette) == 1 and 0 < len(palette[0]) <= 768 and len(palette[0]) % 3 == 0, 'PNG palette is invalid'
+          compressed = b''.join(payload for kind, payload in chunks if kind == b'IDAT')
+          decoder = zlib.decompressobj()
+          pixels = decoder.decompress(compressed, 64 * 1024 * 1024)
+          assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail, 'PNG pixel stream is invalid or too large'
+          channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+          passes = ((0, 0, 1, 1),) if interlace == 0 else ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+          offset = 0
+          for x, y, dx, dy in passes:
+              columns = max(0, (width - x + dx - 1) // dx)
+              rows = max(0, (height - y + dy - 1) // dy)
+              if columns == 0 or rows == 0:
+                  continue
+              stride = (columns * channels * depth + 7) // 8 + 1
+              assert offset + rows * stride <= len(pixels), 'PNG pixel data is truncated'
+              assert all(pixels[offset + row * stride] <= 4 for row in range(rows)), 'PNG row filter is invalid'
+              offset += rows * stride
+          assert offset == len(pixels), 'PNG pixel dimensions do not match its header'
+          print(f'Profile logo link and {width}x{height} PNG verified')
+          PY
